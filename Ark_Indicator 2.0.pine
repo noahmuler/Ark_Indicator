@@ -6,7 +6,7 @@ indicator("Ark Indicator", overlay=true, max_lines_count=500, max_labels_count=5
 //===============================================================================
 
                 //Author: Ark Labs
-                //Version: 1.6.0
+                //Version: 2.1.0
                 //Last Updated: August 2026
 
 //DESCRIPTION:
