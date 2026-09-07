@@ -241,7 +241,7 @@ var eq_prev_top = 0., var eq_top_x = 0, var eq_prev_btm = 0., var eq_btm_x = 0
 
 grp_mss = "🔄 Market Structure Shifts"
 mssSH   = input.bool(true, 'Market Structure Shifts', group = grp_mss)
-mssTX   = input.bool(true, 'Show Market Structure Shifts Text', group = grp_mss)
+mssTX   = input.bool(false, 'Show Market Structure Shifts Text', group = grp_mss)
 mssAlign = input.string('top_center', 'MSS Label Position', options=['top_left', 'top_center', 'top_right'], group = grp_mss)
 mssLN   = input.int(7, "Detection Length", minval = 1, group = grp_mss, display = disp)
 mssDO   = input.string('First', 'Display Market Structure Shifts', options = ['All', 'First', 'Last'], group = grp_mss, display = disp)
@@ -414,7 +414,7 @@ orbHighC       = input.color(color.new(#02c80a, 0), 'Line Colors : High', inline
 orbLowC        = input.color(color.new(#5e2395, 0), 'Low', inline = 'orbl', group = grp_orb)
 orbFillHighC   = input.color(color.new(#02c80a, 90), 'Fill Colors : Upper Half', inline = 'orbf', group = grp_orb)
 orbFillLowC    = input.color(color.new(#5e2395, 90), 'Lower Half', inline = 'orbf', group = grp_orb)
-orbShowBreaks  = input.bool(false, 'Show Breakout Labels', group = grp_orb)
+orbShowBreaks  = input.bool(true, 'Show Breakout Labels', group = grp_orb)
 
 
 //------------------------------------------------------------------------------
