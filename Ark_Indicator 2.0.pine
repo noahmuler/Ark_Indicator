@@ -314,7 +314,7 @@ londonCloseS = input.session("1000-1100", "", inline="lonc", group=grp_liq)
 // tape data isn't available on standard OHLCV feeds.
 
 grp_vp      = "📊 Session Volume Profile"
-vpSH        = input.bool(false, 'Enable Session Volume Profile', group = grp_vp, tooltip = 'Recomputes every bar within the active session. For heavy timeframe/anchor combinations (e.g. Week anchor on a 1M chart) consider lowering rows or using a Day/Session anchor for better performance.')
+vpSH        = input.bool(true, 'Enable Session Volume Profile', group = grp_vp, tooltip = 'Recomputes every bar within the active session. For heavy timeframe/anchor combinations (e.g. Week anchor on a 1M chart) consider lowering rows or using a Day/Session anchor for better performance.')
 vpAnchor    = input.string('Day', 'Anchor Period', options = ['Day', 'Week', 'Custom Session'], group = grp_vp, display = disp)
 vpCustomS   = input.session('0930-1600', 'Custom Session (if selected above)', group = grp_vp, display = disp)
 vpRows      = input.int(60, 'Number of Rows', minval = 10, maxval = 300, group = grp_vp, tooltip = 'Higher = a smoother, more granular profile (closer to a true footprint/volume histogram). The whole profile renders as 3 polylines (not one box per row), so raising this no longer costs extra chart objects - the only cost is computation time.')
