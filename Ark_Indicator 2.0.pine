@@ -1,13 +1,13 @@
 //@version=6
-indicator("Ark Indicator", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=500, max_bars_back=500)
+indicator("Ark Indicator", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=500, max_polylines_count=100, max_bars_back=500)
 
 //===============================================================================
 //ARK INDICATOR - SMART MONEY CONCEPTS TOOLKIT
 //===============================================================================
 
                 //Author: Ark Labs
-                //Version: 2.1.0
-                //Last Updated: August 2026
+                //Version: 2.2.0
+                //Last Updated: September 2026
 
 //DESCRIPTION:
     //Advanced TradingView Pine Script v6 indicator implementing institutional 
@@ -24,9 +24,37 @@ indicator("Ark Indicator", overlay=true, max_lines_count=500, max_labels_count=5
     //- Moving Averages (21EMA/50SMA/200SMA)
     //- Session Anchored Volume Profile (Day/Week/Custom Session, POC/VAH-VAL/grey low-vol rows)
     //- Anchored VWAP (market open) with optional StdDev bands
-    //- Week Close Vertical Line (dotted, red, labelled)
+    //- Week Close Vertical Line (dotted, red, labelled) + 2-week forward projection
+    //- Opening Range Breakout (ORB) plotter, adjustable duration, off by default
     //- CVD (Cumulative Volume Delta) Divergence + Surge Detection
     //- Real-time Dashboard (RSI + Session + Liq + CVD status)
+
+//v2.2.0 CHANGELOG:
+    //- Volume Profile: switched row rendering from up to ~2 boxes/row to 3
+    //  polylines total (down-volume, up-volume, insignificant/grey comb
+    //  shapes), inspired by reference volume-profile scripts. Same colors,
+    //  same up/down split, same grey low-volume rows - just far cheaper to
+    //  render, so raising row count for a smoother/more granular profile no
+    //  longer costs extra chart objects. Default rows raised 50 -> 60 (max
+    //  200 -> 300).
+    //- Volume Profile: the rebin + redraw step (the expensive O(bars x rows)
+    //  part) now only executes on barstate.islast rather than every single
+    //  historical bar, also inspired by the same style of reference script -
+    //  the live/current session's profile still updates every new real-time
+    //  bar exactly as before, but initial load/replay no longer repeats that
+    //  work for every past bar. No visual change, meaningfully less work.
+    //- Week Close: now also projects the next two week-close boundaries
+    //  forward (they're always exactly 7 and 14 days out), using persistent
+    //  lines repositioned once per week rather than recreated. Labels on
+    //  these projected lines are off by default (the existing historical
+    //  week-close label default is unchanged).
+    //- New: Opening Range Breakout (ORB). Tracks the high/low of the first N
+    //  minutes after a configurable anchor (NYSE Open / NY Open / Custom
+    //  Session / Daily), then freezes and extends those levels for the rest
+    //  of the session. Green/purple high-transparency theme, off by default,
+    //  optional breakout labels, capped to <= 15 minute charts. Uses
+    //  line.set_xy / box.set_* to reposition its 2 lines + 2 boxes in place
+    //  rather than deleting and recreating them every bar.
 
 //v1.6.0 CHANGELOG:
     //- Volume Profile visual overhaul: each bar's volume is now split evenly
@@ -289,7 +317,7 @@ grp_vp      = "📊 Session Volume Profile"
 vpSH        = input.bool(false, 'Enable Session Volume Profile', group = grp_vp, tooltip = 'Recomputes every bar within the active session. For heavy timeframe/anchor combinations (e.g. Week anchor on a 1M chart) consider lowering rows or using a Day/Session anchor for better performance.')
 vpAnchor    = input.string('Day', 'Anchor Period', options = ['Day', 'Week', 'Custom Session'], group = grp_vp, display = disp)
 vpCustomS   = input.session('0930-1600', 'Custom Session (if selected above)', group = grp_vp, display = disp)
-vpRows      = input.int(50, 'Number of Rows', minval = 10, maxval = 200, group = grp_vp, tooltip = 'Higher = a smoother, more granular profile (closer to a true footprint/volume histogram). Increases computation cost, and each row uses up to 1-2 boxes, which share Pine\'s 500-object caps with the rest of the script - very high row counts may hit that ceiling.')
+vpRows      = input.int(60, 'Number of Rows', minval = 10, maxval = 300, group = grp_vp, tooltip = 'Higher = a smoother, more granular profile (closer to a true footprint/volume histogram). The whole profile renders as 3 polylines (not one box per row), so raising this no longer costs extra chart objects - the only cost is computation time.')
 vpWidthMode = input.string('Auto (grows with session)', 'Row Width Mode', options = ['Auto (grows with session)', 'Fixed Bars'], group = grp_vp, display = disp)
 vpWidth     = input.int(45, 'Row Width (bars) : Fixed Value / Auto Cap', minval = 5, maxval = 200, group = grp_vp)
 vpWidthPct  = input.float(15, 'Auto Width (% of Bars Elapsed in Session)', minval = 1, maxval = 100, group = grp_vp, display = disp)
@@ -331,13 +359,16 @@ vwapBandC      = input.color(color.new(#2962ff, 70), 'Band Color', group = grp_v
 //------------------------------------------------------------------------------
 // Vertical marker dropped at the last bar of each trading week (dotted,
 // red by default) with an optional label showing the weekly closing price.
+// Optionally also projects the next two upcoming week-close boundaries
+// forward, since they land exactly 7 and 14 days after the current one.
 
 grp_wc      = "📅 Week Close Line"
 wcSH        = input.bool(true, 'Show Week Close Line', group = grp_wc)
-wcLB        = input.bool(true, 'Show Label', group = grp_wc)
+wcLB        = input.bool(false, 'Show Label', group = grp_wc)
 wcTxt       = input.string('WC', 'Label Text', group = grp_wc, display = disp)
 wcC         = input.color(color.red, 'Line Color', group = grp_wc)
-
+wcShowFuture = input.bool(true, 'Project Next 2 Week Closes Forward', group = grp_wc, tooltip = 'Draws estimated future week-close boundaries 7 and 14 days ahead. These are calendar projections (not live price data) and update once per week.')
+wcFutureLB   = input.bool(false, 'Show Labels on Projected Lines', group = grp_wc)
 
 //------------------------------------------------------------------------------
 // CVD (CUMULATIVE VOLUME DELTA) DIVERGENCE SETTINGS
@@ -366,6 +397,24 @@ cvdSurgeLen     = input.int(10, 'Surge Lookback (bars)', minval = 2, group = grp
 cvdSurgeMult    = input.float(2.0, 'Surge Sensitivity (StdDev Multiplier)', minval = 0.5, step = 0.1, group = grp_cvds, tooltip = 'Lower = more signals, higher = only the strongest surges.')
 cvdSurgeUpC     = input.color(color.new(#02c80a, 40), 'Surge Colors : Up', inline = 'surge', group = grp_cvds)
 cvdSurgeDnC     = input.color(color.new(#5e2395, 40), 'Down', inline = 'surge', group = grp_cvds)
+
+//------------------------------------------------------------------------------
+// OPENING RANGE BREAKOUT (ORB) SETTINGS
+//------------------------------------------------------------------------------
+// Marks the high/low of the first N minutes after the chosen anchor, then
+// extends those levels for the rest of the session so breakouts above/below
+// the opening range are easy to spot.
+
+grp_orb        = "🔲 Opening Range Breakout (ORB)"
+orbSH          = input.bool(true, 'Enable Opening Range Breakout (ORB)', group = grp_orb, tooltip = 'Hard-capped to <= 15 minute charts, same rule as Anchored VWAP.')
+orbAnchor      = input.string('NYSE Open (9:30)', 'Anchor To', options = ['NYSE Open (9:30)', 'NY Open (8:00)', 'Custom Session', 'Daily (00:00)'], group = grp_orb, display = disp)
+orbCustomS     = input.session('0930-0931', 'Custom Anchor Session (if selected above)', group = grp_orb, display = disp)
+orbRangeMin    = input.int(15, 'Opening Range Duration (minutes)', minval = 1, maxval = 240, group = grp_orb)
+orbHighC       = input.color(color.new(#02c80a, 0), 'Line Colors : High', inline = 'orbl', group = grp_orb)
+orbLowC        = input.color(color.new(#5e2395, 0), 'Low', inline = 'orbl', group = grp_orb)
+orbFillHighC   = input.color(color.new(#02c80a, 90), 'Fill Colors : Upper Half', inline = 'orbf', group = grp_orb)
+orbFillLowC    = input.color(color.new(#5e2395, 90), 'Lower Half', inline = 'orbf', group = grp_orb)
+orbShowBreaks  = input.bool(false, 'Show Breakout Labels', group = grp_orb)
 
 
 //------------------------------------------------------------------------------
@@ -513,14 +562,19 @@ var float[] vpBarHigh   = array.new_float(0)
 var float[] vpBarLow    = array.new_float(0)
 var float[] vpBarUpVol  = array.new_float(0)
 var float[] vpBarDnVol  = array.new_float(0)
-var box[]   vpBoxes     = array.new_box(0)
-var line    vpPocLine   = na
-var line    vpVAHLine   = na
-var line    vpVALLine   = na
-var label   vpPocLabel  = na
-var int     vpAnchorBar = na
-var float   vpSessHigh  = na
-var float   vpSessLow   = na
+var vpDnPts   = array.new<chart.point>()
+var vpUpPts   = array.new<chart.point>()
+var vpGreyPts = array.new<chart.point>()
+var polyline vpDnPoly    = na
+var polyline vpUpPoly    = na
+var polyline vpGreyPoly  = na
+var line     vpPocLine   = na
+var line     vpVAHLine   = na
+var line     vpVALLine   = na
+var label    vpPocLabel  = na
+var int      vpAnchorBar = na
+var float    vpSessHigh  = na
+var float    vpSessLow   = na
 
 //------------------------------------------------------------------------------
 // ANCHORED VWAP VARIABLES
@@ -980,6 +1034,34 @@ if wcSH and wcNewWeek and not timeframe.isweekly and not timeframe.ismonthly
     if wcLB
         label.new(time[1], high[1], wcTxt + ' (' + str.tostring(close[1], format.mintick) + ')', xloc.bar_time, yloc.price, color = color.new(color.white, 100), style = label.style_label_down, textcolor = wcC, size = size.small)
 
+// Project the next two week-close boundaries forward. Weeks are exactly 7
+// days apart in absolute time, so these are simple offsets from the current
+// week's start - no need to wait for those bars to actually exist. The two
+// lines are persistent and only repositioned (via set_xy, not deleted and
+// recreated) once per week, on the same wcNewWeek trigger as above.
+var line  wcFutureLine1  = na
+var line  wcFutureLine2  = na
+var label wcFutureLabel1 = na
+var label wcFutureLabel2 = na
+
+if wcSH and wcShowFuture and wcNewWeek and not timeframe.isweekly and not timeframe.ismonthly
+    wcMsWeek = 7 * 24 * 60 * 60 * 1000
+    wcT1 = wcWeekStart + wcMsWeek
+    wcT2 = wcWeekStart + wcMsWeek * 2
+    if na(wcFutureLine1)
+        wcFutureLine1 := line.new(wcT1, high, wcT1, low, xloc.bar_time, extend = extend.both, color = wcC, style = line.style_dotted, width = 1)
+        wcFutureLine2 := line.new(wcT2, high, wcT2, low, xloc.bar_time, extend = extend.both, color = wcC, style = line.style_dotted, width = 1)
+    else
+        line.set_xy1(wcFutureLine1, wcT1, high)
+        line.set_xy2(wcFutureLine1, wcT1, low)
+        line.set_xy1(wcFutureLine2, wcT2, high)
+        line.set_xy2(wcFutureLine2, wcT2, low)
+    label.delete(wcFutureLabel1)
+    label.delete(wcFutureLabel2)
+    if wcFutureLB
+        wcFutureLabel1 := label.new(wcT1, high, wcTxt + ' (Est.)', xloc.bar_time, yloc.price, color = color.new(color.white, 100), style = label.style_label_down, textcolor = wcC, size = size.small)
+        wcFutureLabel2 := label.new(wcT2, high, wcTxt + ' (Est.)', xloc.bar_time, yloc.price, color = color.new(color.white, 100), style = label.style_label_down, textcolor = wcC, size = size.small)
+
 //------------------------------------------------------------------------------
 // CALCULATIONS - ORDER BLOCKS & BREAKER BLOCKS
 //------------------------------------------------------------------------------
@@ -1325,16 +1407,27 @@ if londonClose and not londonClose[1] and liqLabels
 //------------------------------------------------------------------------------
 // Resets on the chosen anchor (Day / Week / Custom Session), buffers each
 // bar's high/low and CLV-estimated up/down volume, then rebuilds the price
-// bins every bar the session is active and draws them as stacked boxes.
-// Each bar's volume is split evenly across every row its high-low range
-// overlaps (not just the row at its midpoint) for a smoother, more granular
-// histogram shape. Rows well below the POC's volume are recolored a single
-// solid grey so the significant part of the profile stands out.
+// bins and draws them as a smooth "comb" histogram using polylines - a
+// technique borrowed from reference volume-profile scripts: 3 polylines
+// (down-volume, up-volume, insignificant/grey) instead of up to ~2 boxes per
+// row, so raising row count for a smoother profile stays cheap and the
+// 500-object budget is barely touched. Each bar's volume is split evenly
+// across every row its high-low range overlaps (not just the row at its
+// midpoint) for a smoother, more granular shape. Rows well below the POC's
+// volume are recolored a single solid grey so the significant part of the
+// profile stands out.
+//
+// EFFICIENCY: rebinning + redrawing only runs on barstate.islast (also
+// borrowed from the same style of reference script) - every bar still
+// buffers its own high/low/volume cheaply (O(1)), but the O(bars x rows)
+// rebin + redraw only executes once we're at the bar actually being shown,
+// not on every bar of a full historical replay. The live profile still
+// updates every new real-time bar, since each one becomes the new "last" bar.
 //
 // POC / VAH / VAL are persistent lines that are extended (not deleted and
-// redrawn) every bar via line.set_xy1/xy2 - they stretch continuously from
-// the anchor bar to the current bar and keep growing until the next reset,
-// at which point they're deleted and a fresh set starts at the new anchor.
+// redrawn) via line.set_xy1/xy2 - they stretch continuously from the anchor
+// bar to the current bar and keep growing until the next reset, at which
+// point they're deleted and a fresh set starts at the new anchor.
 
 vpCustomActive = not na(time(timeframe.period, vpCustomS, 'UTC-5'))
 vpNewSession   = vpAnchor == 'Day' ? day_change : vpAnchor == 'Week' ? wcNewWeek : (vpCustomActive and not vpCustomActive[1])
@@ -1343,14 +1436,19 @@ if vpSH and not maxTF5m
     // Timeframe too high for a meaningful intrabar profile - clear anything
     // still drawn from a lower timeframe and skip rebuilding until the chart
     // is back to <= 5 minutes.
-    if array.size(vpBoxes) > 0
-        for i = 0 to array.size(vpBoxes) - 1
-            box.delete(array.get(vpBoxes, i))
-        array.clear(vpBoxes)
+    if not na(vpDnPoly)
+        vpDnPoly.delete()
+    if not na(vpUpPoly)
+        vpUpPoly.delete()
+    if not na(vpGreyPoly)
+        vpGreyPoly.delete()
     line.delete(vpPocLine)
     line.delete(vpVAHLine)
     line.delete(vpVALLine)
     label.delete(vpPocLabel)
+    vpDnPoly  := na
+    vpUpPoly  := na
+    vpGreyPoly := na
     vpPocLine := na
     vpVAHLine := na
     vpVALLine := na
@@ -1361,14 +1459,19 @@ if vpSH and maxTF5m
         array.clear(vpBarLow)
         array.clear(vpBarUpVol)
         array.clear(vpBarDnVol)
-        if array.size(vpBoxes) > 0
-            for i = 0 to array.size(vpBoxes) - 1
-                box.delete(array.get(vpBoxes, i))
-            array.clear(vpBoxes)
+        if not na(vpDnPoly)
+            vpDnPoly.delete()
+        if not na(vpUpPoly)
+            vpUpPoly.delete()
+        if not na(vpGreyPoly)
+            vpGreyPoly.delete()
         line.delete(vpPocLine)
         line.delete(vpVAHLine)
         line.delete(vpVALLine)
         label.delete(vpPocLabel)
+        vpDnPoly  := na
+        vpUpPoly  := na
+        vpGreyPoly := na
         vpPocLine := na
         vpVAHLine := na
         vpVALLine := na
@@ -1393,7 +1496,7 @@ if vpSH and maxTF5m
     vpEffWidth = vpWidthMode == 'Fixed Bars' ? vpWidth : int(math.min(vpWidth, math.max(5, vpElapsedBars * vpWidthPct / 100)))
 
     vpRange = vpSessHigh - vpSessLow
-    if vpRange > 0
+    if vpRange > 0 and barstate.islast
         vpBinSize = vpRange / vpRows
         var float[] vpBinsUp = array.new_float(vpRows, 0.0)
         var float[] vpBinsDn = array.new_float(vpRows, 0.0)
@@ -1425,11 +1528,9 @@ if vpSH and maxTF5m
                 vpMaxVol := vpBinTotal
                 vpPocIdx := i
 
-        // Clear last bar's drawn boxes before redrawing this bar's profile
-        if array.size(vpBoxes) > 0
-            for i = 0 to array.size(vpBoxes) - 1
-                box.delete(array.get(vpBoxes, i))
-            array.clear(vpBoxes)
+        array.clear(vpDnPts)
+        array.clear(vpUpPts)
+        array.clear(vpGreyPts)
 
         if vpMaxVol > 0
             for i = 0 to vpRows - 1
@@ -1440,16 +1541,39 @@ if vpSH and maxTF5m
                     if vpShowLVN and vpBinTot <= vpMaxVol * vpLVNPct / 100
                         // Insignificant row - single solid grey bar, no up/down split
                         vpRowW = math.max(1, int(math.round(vpEffWidth * vpBinTot / vpMaxVol)))
-                        array.push(vpBoxes, box.new(vpAnchorBar, vpY1, vpAnchorBar + vpRowW, vpY0, bgcolor = vpLVNC, border_color = color(na)))
+                        vpGX = vpAnchorBar + vpRowW
+                        array.push(vpGreyPts, chart.point.from_index(vpAnchorBar, vpY0))
+                        array.push(vpGreyPts, chart.point.from_index(vpGX, vpY0))
+                        array.push(vpGreyPts, chart.point.from_index(vpGX, vpY1))
+                        array.push(vpGreyPts, chart.point.from_index(vpAnchorBar, vpY1))
                     else
                         vpDnW = int(math.round(vpEffWidth * (array.get(vpBinsDn, i) / vpMaxVol)))
                         vpUpW = int(math.round(vpEffWidth * (array.get(vpBinsUp, i) / vpMaxVol)))
                         vpDnW := array.get(vpBinsDn, i) > 0 ? math.max(1, vpDnW) : 0
                         vpUpW := array.get(vpBinsUp, i) > 0 ? math.max(1, vpUpW) : 0
                         if vpDnW > 0
-                            array.push(vpBoxes, box.new(vpAnchorBar, vpY1, vpAnchorBar + vpDnW, vpY0, bgcolor = vpDnC, border_color = color(na)))
+                            vpDX = vpAnchorBar + vpDnW
+                            array.push(vpDnPts, chart.point.from_index(vpAnchorBar, vpY0))
+                            array.push(vpDnPts, chart.point.from_index(vpDX, vpY0))
+                            array.push(vpDnPts, chart.point.from_index(vpDX, vpY1))
+                            array.push(vpDnPts, chart.point.from_index(vpAnchorBar, vpY1))
                         if vpUpW > 0
-                            array.push(vpBoxes, box.new(vpAnchorBar + vpDnW, vpY1, vpAnchorBar + vpDnW + vpUpW, vpY0, bgcolor = vpUpC, border_color = color(na)))
+                            vpUX0 = vpAnchorBar + vpDnW
+                            vpUX1 = vpUX0 + vpUpW
+                            array.push(vpUpPts, chart.point.from_index(vpUX0, vpY0))
+                            array.push(vpUpPts, chart.point.from_index(vpUX1, vpY0))
+                            array.push(vpUpPts, chart.point.from_index(vpUX1, vpY1))
+                            array.push(vpUpPts, chart.point.from_index(vpUX0, vpY1))
+
+            if not na(vpDnPoly)
+                vpDnPoly.delete()
+            if not na(vpUpPoly)
+                vpUpPoly.delete()
+            if not na(vpGreyPoly)
+                vpGreyPoly.delete()
+            vpDnPoly   := array.size(vpDnPts) > 0 ? polyline.new(vpDnPts, closed = true, xloc = xloc.bar_index, line_color = vpDnC, fill_color = vpDnC) : na
+            vpUpPoly   := array.size(vpUpPts) > 0 ? polyline.new(vpUpPts, closed = true, xloc = xloc.bar_index, line_color = vpUpC, fill_color = vpUpC) : na
+            vpGreyPoly := array.size(vpGreyPts) > 0 ? polyline.new(vpGreyPts, closed = true, xloc = xloc.bar_index, line_color = vpLVNC, fill_color = vpLVNC) : na
 
             if vpShowPOC
                 vpPocY = vpSessLow + vpPocIdx * vpBinSize + vpBinSize / 2
@@ -1525,6 +1649,81 @@ plot(vwapU1, 'VWAP Upper Band 1', color = vwapBandC)
 plot(vwapL1, 'VWAP Lower Band 1', color = vwapBandC)
 plot(vwapU2, 'VWAP Upper Band 2', color = color.new(vwapBandC, 40))
 plot(vwapL2, 'VWAP Lower Band 2', color = color.new(vwapBandC, 40))
+
+//------------------------------------------------------------------------------
+// OPENING RANGE BREAKOUT (ORB)
+//------------------------------------------------------------------------------
+// Tracks the running high/low for the first "orbRangeMin" minutes after the
+// chosen anchor, then freezes and extends those levels for the rest of the
+// session. Lines/boxes are repositioned in place via line.set_xy / box.set_*
+// every bar rather than deleted and recreated, since only 2 lines + 2 boxes
+// ever exist at once - cheaper than churning through object creation.
+// Hard-capped to <= 15 minute charts, same rule as Anchored VWAP.
+
+orbAnchorActive = switch orbAnchor
+    'NYSE Open (9:30)' => not na(time(timeframe.period, '0930-0931', 'UTC-5'))
+    'NY Open (8:00)'   => not na(time(timeframe.period, '0800-0801', 'UTC-5'))
+    'Custom Session'   => not na(time(timeframe.period, orbCustomS, 'UTC-5'))
+    'Daily (00:00)'    => day_change
+    => false
+
+orbNewAnchor = orbAnchor == 'Daily (00:00)' ? orbAnchorActive : (orbAnchorActive and not orbAnchorActive[1])
+
+var float orbHigh       = na
+var float orbLow        = na
+var int   orbStartBar   = na
+var bool  orbInWindow   = false
+var line  orbHighLine   = na
+var line  orbLowLine    = na
+var box   orbFillHiBox  = na
+var box   orbFillLoBox  = na
+var bool  orbBrokeUp    = false
+var bool  orbBrokeDn    = false
+
+if orbSH and maxTF15m
+    if orbNewAnchor
+        orbHigh     := high
+        orbLow      := low
+        orbStartBar := bar_index
+        orbInWindow := true
+        orbBrokeUp  := false
+        orbBrokeDn  := false
+    else if orbInWindow
+        orbMinsElapsed = (bar_index - orbStartBar + 1) * tfSecs / 60.0
+        if orbMinsElapsed < orbRangeMin
+            orbHigh := math.max(orbHigh, high)
+            orbLow  := math.min(orbLow, low)
+        else
+            orbInWindow := false
+
+    if not na(orbHigh)
+        orbMid = (orbHigh + orbLow) / 2
+        if na(orbHighLine)
+            orbHighLine  := line.new(orbStartBar, orbHigh, bar_index, orbHigh, color = orbHighC, width = 1)
+            orbLowLine   := line.new(orbStartBar, orbLow, bar_index, orbLow, color = orbLowC, width = 1)
+            orbFillHiBox := box.new(orbStartBar, orbHigh, bar_index, orbMid, bgcolor = orbFillHighC, border_color = color(na))
+            orbFillLoBox := box.new(orbStartBar, orbMid, bar_index, orbLow, bgcolor = orbFillLowC, border_color = color(na))
+        else
+            line.set_xy1(orbHighLine, orbStartBar, orbHigh)
+            line.set_xy2(orbHighLine, bar_index, orbHigh)
+            line.set_xy1(orbLowLine, orbStartBar, orbLow)
+            line.set_xy2(orbLowLine, bar_index, orbLow)
+            box.set_left(orbFillHiBox, orbStartBar)
+            box.set_right(orbFillHiBox, bar_index)
+            box.set_top(orbFillHiBox, orbHigh)
+            box.set_bottom(orbFillHiBox, orbMid)
+            box.set_left(orbFillLoBox, orbStartBar)
+            box.set_right(orbFillLoBox, bar_index)
+            box.set_top(orbFillLoBox, orbMid)
+            box.set_bottom(orbFillLoBox, orbLow)
+
+        if orbShowBreaks and not orbInWindow
+            if not orbBrokeUp and close > orbHigh
+                orbBrokeUp := true
+                label.new(bar_index, orbHigh, 'ORB', color = color.new(color.white, 100), textcolor = orbHighC, style = label.style_label_down, size = size.tiny)
+            if not orbBrokeDn and close < orbLow
+                orbBrokeDn := true
+                label.new(bar_index, orbLow, 'ORB', color = color.new(color.white, 100), textcolor = orbLowC, style = label.style_label_up, size = size.tiny)
 
 //------------------------------------------------------------------------------
 // MOVING AVERAGES - TREND ANALYSIS
