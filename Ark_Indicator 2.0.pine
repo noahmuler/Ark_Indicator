@@ -328,7 +328,7 @@ vpPocC      = input.color(color.new(#ff5100, 0), '', inline = 'vpoc', group = gr
 vpShowVA    = input.bool(true, 'Show Value Area (VAH / VAL)', inline = 'vpva', group = grp_vp, tooltip = 'VAH/VAL lines extend from the profile anchor to the current bar and keep extending until the profile resets on the next anchor.')
 vpVAHC      = input.color(color.new(#02c80a, 0), 'VAH', inline = 'vpva', group = grp_vp)
 vpVALC      = input.color(color.new(#5e2395, 0), 'VAL', inline = 'vpva', group = grp_vp)
-vpVAPct     = input.float(70, 'Value Area %', minval = 10, maxval = 100, step = 5, group = grp_vp, display = disp)
+vpVAPct     = input.float(40, 'Value Area %', minval = 10, maxval = 100, step = 5, group = grp_vp, display = disp)
 vpShowLVN   = input.bool(true, 'Grey Out Low-Volume Rows', inline = 'vplvn', group = grp_vp, tooltip = 'Recolors rows below the threshold as a single solid grey bar instead of the up/down split, making the significant part of the profile stand out.')
 vpLVNC      = input.color(color.new(#787b86, 40), '', inline = 'vplvn', group = grp_vp)
 vpLVNPct    = input.float(20, 'Low-Volume Threshold (% of POC Volume)', minval = 1, maxval = 100, group = grp_vp, display = disp)
