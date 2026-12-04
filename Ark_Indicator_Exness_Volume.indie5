@@ -1,0 +1,707 @@
+# indie:lang_version = 5
+# Ark Indicator - Volume and Reference Prices
+# Split from the Ark Indicator Indie v5 port to stay within the
+# Exness Terminal drawing-change limit.
+
+from datetime import datetime, timedelta
+from math import isnan, nan, sqrt
+
+from indie import Color, MainContext, color, indicator, line_style, param, plot
+from indie.algorithms import Atr, Ema, PivotHighLow, Rsi, Sma
+from indie.drawings import (
+    AbsolutePosition,
+    LabelAbs,
+    LineSegment,
+    Rectangle,
+    RelativePosition,
+    Table,
+    TableCell,
+    TableRow,
+    horizontal_anchor as ha,
+    vertical_anchor as va,
+)
+
+
+GREEN = color.hex('#02C80A')
+PURPLE = color.hex('#5E2395')
+ORANGE = color.hex('#FF5100')
+BLUE = color.hex('#2962FF')
+GRAY = color.hex('#787B86')
+WHITE = color.WHITE
+BLACK = color.hex('#000000')
+PROFILE_ROWS = 512
+PROFILE_MAX_BARS = 3000
+
+@indicator('Ark Indicator - Volume and Reference Prices', overlay_main_pane=True)
+@param.bool('show_volume_profile', default=True, title='Volume Profile: Show session profile')
+@param.bool('show_previous_profile', default=True, title='Volume Profile: Show previous day')
+@param.bool('show_vwap', default=True, title='VWAP: Show anchored VWAP')
+@param.str('vwap_anchor', default='Daily (00:00)', options=['NYSE Open (9:30)', 'NY Open (8:00)', 'Daily (00:00)'], title='VWAP: Anchor')
+@param.bool('show_vwap_bands', default=True, title='VWAP: Show standard-deviation bands')
+@param.bool('show_cvd', default=True, title='CVD: Enable divergence and surge calculations')
+@param.int('cvd_pivot_length', default=5, min=1, max=20, title='CVD: Pivot length')
+@param.int('cvd_min_bars', default=10, min=1, max=100, title='CVD: Minimum signal spacing')
+@param.float('cvd_min_delta_pct', default=8.0, min=0.0, max=100.0, step=1.0, title='CVD: Minimum pivot shift (%)')
+@param.str('cvd_reset', default='Day', options=['None', 'Day', 'Week', 'Killzone Session'], title='CVD: Reset period')
+@param.bool('show_hidden_cvd', default=True, title='CVD: Show hidden continuation divergences')
+@param.bool('show_cvd_surge', default=True, title='CVD: Show surge markers')
+@param.float('cvd_surge_mult', default=2.0, min=0.5, max=10.0, step=0.1, title='CVD: Surge sensitivity')
+@param.int('killzone_max_minutes', default=45, min=1, max=60, title='Sessions: Maximum chart minutes')
+@param.bool('show_moving_averages', default=True, title='Trend: Show moving averages')
+@param.bool('show_dashboard', default=True, title='Dashboard: Show market summary')
+@plot.line(title='21 EMA', line_style=line_style.DASHED)
+@plot.line(title='50 SMA')
+@plot.line(title='200 SMA')
+@plot.line(title='Anchored VWAP')
+@plot.line(title='VWAP Upper Band')
+@plot.line(title='VWAP Lower Band')
+@plot.line(title='VWAP Upper Band 2')
+@plot.line(title='VWAP Lower Band 2')
+@plot.marker(color=GREEN(0.6), style=plot.marker_style.CIRCLE, position=plot.marker_position.BELOW, size=2, title='CVD Surge Up (S)')
+@plot.marker(color=GREEN(0.6), style=plot.marker_style.CIRCLE, position=plot.marker_position.BELOW, size=3, title='CVD Surge Up (M)')
+@plot.marker(color=GREEN(0.6), style=plot.marker_style.CIRCLE, position=plot.marker_position.BELOW, size=4, title='CVD Surge Up (L)')
+@plot.marker(color=GREEN(0.6), style=plot.marker_style.CIRCLE, position=plot.marker_position.BELOW, size=5, title='CVD Surge Up (XL)')
+@plot.marker(color=PURPLE(0.6), style=plot.marker_style.CIRCLE, position=plot.marker_position.ABOVE, size=2, title='CVD Surge Down (S)')
+@plot.marker(color=PURPLE(0.6), style=plot.marker_style.CIRCLE, position=plot.marker_position.ABOVE, size=3, title='CVD Surge Down (M)')
+@plot.marker(color=PURPLE(0.6), style=plot.marker_style.CIRCLE, position=plot.marker_position.ABOVE, size=4, title='CVD Surge Down (L)')
+@plot.marker(color=PURPLE(0.6), style=plot.marker_style.CIRCLE, position=plot.marker_position.ABOVE, size=5, title='CVD Surge Down (XL)')
+class Main(MainContext):
+    def __init__(self):
+        self._cvd = self.new_var(0.0)
+        cvd_history: list[float] = []
+        cvd_rocs: list[float] = []
+        vp_data: list[float] = []
+        previous_vp_data: list[float] = []
+        vp_lines: list[LineSegment] = []
+        previous_vp_lines: list[LineSegment] = []
+        self._cvd_history = self.new_var(cvd_history)
+        self._cvd_rocs = self.new_var(cvd_rocs)
+        self._cvd_surge_up = self.new_var(False)
+        self._cvd_surge_down = self.new_var(False)
+        self._cvd_prev_high_price = self.new_var(nan)
+        self._cvd_prev_high_value = self.new_var(nan)
+        self._cvd_prev_high_time = self.new_var(0.0)
+        self._cvd_prev_low_price = self.new_var(nan)
+        self._cvd_prev_low_value = self.new_var(nan)
+        self._cvd_prev_low_time = self.new_var(0.0)
+        self._cvd_last_bear_bar = self.new_var(-100000)
+        self._cvd_last_bull_bar = self.new_var(-100000)
+
+        self._vwap_pv = self.new_var(0.0)
+        self._vwap_vol = self.new_var(0.0)
+        self._vwap_pv2 = self.new_var(0.0)
+
+        self._sydney_active = self.new_var(False)
+        self._sydney_start = self.new_var(0.0)
+        self._sydney_high = self.new_var(nan)
+        self._sydney_low = self.new_var(nan)
+        self._asia_active = self.new_var(False)
+        self._asia_start = self.new_var(0.0)
+        self._asia_high = self.new_var(nan)
+        self._asia_low = self.new_var(nan)
+        self._london_active = self.new_var(False)
+        self._london_start = self.new_var(0.0)
+        self._london_high = self.new_var(nan)
+        self._london_low = self.new_var(nan)
+        self._ny_am_active = self.new_var(False)
+        self._ny_am_start = self.new_var(0.0)
+        self._ny_am_high = self.new_var(nan)
+        self._ny_am_low = self.new_var(nan)
+        self._ny_pm_active = self.new_var(False)
+        self._ny_pm_start = self.new_var(0.0)
+        self._ny_pm_high = self.new_var(nan)
+        self._ny_pm_low = self.new_var(nan)
+
+        self._last_pivot_high = self.new_var(nan)
+        self._last_pivot_high_time = self.new_var(0.0)
+        self._last_pivot_low = self.new_var(nan)
+        self._last_pivot_low_time = self.new_var(0.0)
+        self._last_mss_high = self.new_var(nan)
+        self._last_mss_high_time = self.new_var(0.0)
+        self._last_mss_low = self.new_var(nan)
+        self._last_mss_low_time = self.new_var(0.0)
+        bull_order_blocks: list[Rectangle] = []
+        bear_order_blocks: list[Rectangle] = []
+        self._bull_order_blocks = self.new_var(bull_order_blocks)
+        self._bear_order_blocks = self.new_var(bear_order_blocks)
+        self._mog_age = self.new_var(100000)
+
+        self._orb_start = self.new_var(0.0)
+        self._orb_high = self.new_var(nan)
+        self._orb_low = self.new_var(nan)
+        self._orb_frozen = self.new_var(False)
+        self._orb_broke_up = self.new_var(False)
+        self._orb_broke_down = self.new_var(False)
+
+        self._vp_data = self.new_var(vp_data)
+        self._previous_vp_data = self.new_var(previous_vp_data)
+        self._vp_anchor_time = self.new_var(0.0)
+        self._previous_vp_anchor_time = self.new_var(0.0)
+        self._previous_vp_end_time = self.new_var(0.0)
+        self._vp_last_data_bar = self.new_var(-1)
+        self._vp_lines = self.new_var(vp_lines)
+        self._previous_vp_lines = self.new_var(previous_vp_lines)
+        self._vp_last_draw_bar = self.new_var(-1)
+        self._vp_last_draw_config = self.new_var('')
+        self._table = Table(position=RelativePosition(va.TOP, ha.RIGHT, 0.03, 0.75))
+        self._dashboard_last_bar = self.new_var(-1)
+        self._in_killzone = self.new_var(False)
+
+    def _active(self, timestamp: float, period: str, utc_offset: int) -> bool:
+        local_time = datetime.utcfromtimestamp(timestamp + utc_offset * 3600)
+        minute = local_time.hour * 60 + local_time.minute
+        start = int(period[0:2]) * 60 + int(period[2:4])
+        end = int(period[5:7]) * 60 + int(period[7:9])
+        if start <= end:
+            return minute >= start and minute < end
+        return minute >= start or minute < end
+
+    def _same_day(self, first: float, second: float, utc_offset: int) -> bool:
+        a = datetime.utcfromtimestamp(first + utc_offset * 3600)
+        b = datetime.utcfromtimestamp(second + utc_offset * 3600)
+        return a.year == b.year and a.month == b.month and a.day == b.day
+
+    def _same_week(self, first: float, second: float) -> bool:
+        a = datetime.utcfromtimestamp(first)
+        b = datetime.utcfromtimestamp(second)
+        monday_a = a - timedelta(days=a.weekday())
+        monday_b = b - timedelta(days=b.weekday())
+        return (
+            monday_a.year == monday_b.year
+            and monday_a.month == monday_b.month
+            and monday_a.day == monday_b.day
+        )
+
+    def _draw_line(
+        self,
+        time_a: float,
+        price_a: float,
+        time_b: float,
+        price_b: float,
+        line_color: Color,
+        width: int = 1,
+    ) -> None:
+        self.chart.draw(LineSegment(
+            AbsolutePosition(time_a, price_a),
+            AbsolutePosition(time_b, price_b),
+            color=line_color,
+            line_width=width,
+        ))
+
+    def _draw_label(self, timestamp: float, price: float, text: str, text_color: Color) -> None:
+        self.chart.draw(LabelAbs(
+            text,
+            AbsolutePosition(timestamp, price),
+            text_color=text_color,
+            bg_color=BLACK,
+            font_size=8,
+        ))
+
+    def _calculate_volume_profile(
+        self,
+        vp_data: list[float],
+    ) -> tuple[float, float, float]:
+        session_high = vp_data[0]
+        session_low = vp_data[1]
+        for data_index in range(0, len(vp_data), 3):
+            session_high = max(session_high, vp_data[data_index])
+            session_low = min(session_low, vp_data[data_index + 1])
+        profile_range = session_high - session_low
+        if profile_range <= 0.0:
+            return nan, nan, nan
+
+        row_size = profile_range / PROFILE_ROWS
+        bin_volumes: list[float] = []
+        for row in range(0, PROFILE_ROWS):
+            bin_volumes.append(0.0)
+        for data_index in range(0, len(vp_data), 3):
+            bar_high = vp_data[data_index]
+            bar_low = vp_data[data_index + 1]
+            bar_volume = vp_data[data_index + 2]
+            bar_range = bar_high - bar_low
+            if bar_range <= 0.0:
+                row = int(max(
+                    0,
+                    min(PROFILE_ROWS - 1, (bar_low - session_low) / row_size),
+                ))
+                bin_volumes[row] += bar_volume
+                continue
+            first_row = int(max(
+                0,
+                min(PROFILE_ROWS - 1, (bar_low - session_low) / row_size),
+            ))
+            last_row = int(max(
+                0,
+                min(PROFILE_ROWS - 1, (bar_high - session_low) / row_size),
+            ))
+            for row in range(first_row, last_row + 1):
+                row_low = session_low + row * row_size
+                row_high = row_low + row_size
+                overlap = min(bar_high, row_high) - max(bar_low, row_low)
+                if overlap > 0.0:
+                    bin_volumes[row] += bar_volume * overlap / bar_range
+
+        poc_index = 0
+        poc_volume = 0.0
+        total_volume = sum(bin_volumes)
+        if total_volume <= 0.0:
+            return nan, nan, nan
+        for row in range(0, PROFILE_ROWS):
+            if bin_volumes[row] > poc_volume:
+                poc_volume = bin_volumes[row]
+                poc_index = row
+        poc_price = session_low + (poc_index + 0.5) * row_size
+        target_volume = total_volume * 0.7
+        value_area_volume = bin_volumes[poc_index]
+        upper_row = poc_index
+        lower_row = poc_index
+        while value_area_volume < target_volume and (
+            upper_row < PROFILE_ROWS - 1 or lower_row > 0
+        ):
+            next_up = bin_volumes[upper_row + 1] if upper_row < PROFILE_ROWS - 1 else -1.0
+            next_down = bin_volumes[lower_row - 1] if lower_row > 0 else -1.0
+            if next_up >= next_down:
+                upper_row += 1
+                value_area_volume += next_up
+            else:
+                lower_row -= 1
+                value_area_volume += next_down
+        vah_price = session_low + (upper_row + 1) * row_size
+        val_price = session_low + lower_row * row_size
+        return poc_price, vah_price, val_price
+
+    def _draw_profile_levels(
+        self,
+        anchor_time: float,
+        end_time: float,
+        poc_price: float,
+        vah_price: float,
+        val_price: float,
+    ) -> list[LineSegment]:
+        level_lines: list[LineSegment] = []
+        poc_line = LineSegment(
+            AbsolutePosition(anchor_time, poc_price),
+            AbsolutePosition(end_time, poc_price),
+            color=ORANGE,
+            line_width=1,
+            line_style=line_style.DASHED,
+        )
+        self.chart.draw(poc_line)
+        level_lines.append(poc_line)
+        vah_line = LineSegment(
+            AbsolutePosition(anchor_time, vah_price),
+            AbsolutePosition(end_time, vah_price),
+            color=GREEN,
+            line_width=1,
+        )
+        val_line = LineSegment(
+            AbsolutePosition(anchor_time, val_price),
+            AbsolutePosition(end_time, val_price),
+            color=PURPLE,
+            line_width=1,
+        )
+        self.chart.draw(vah_line)
+        self.chart.draw(val_line)
+        level_lines.append(vah_line)
+        level_lines.append(val_line)
+        return level_lines
+
+    def _render_volume_profile(
+        self,
+        vp_data: list[float],
+        anchor_time: float,
+        end_time: float,
+    ) -> list[LineSegment]:
+        poc_price, vah_price, val_price = self._calculate_volume_profile(vp_data)
+        if isnan(poc_price):
+            return []
+        return self._draw_profile_levels(
+            anchor_time,
+            end_time,
+            poc_price,
+            vah_price,
+            val_price,
+        )
+
+    def _draw_liquidity_marker(
+        self,
+        enabled: bool,
+        timestamp: float,
+        previous_timestamp: float,
+        low: float,
+        high: float,
+        atr_value: float,
+        period: str,
+        utc_offset: int,
+        label: str,
+    ) -> None:
+        if enabled and self._active(timestamp, period, utc_offset) and not self._active(
+            previous_timestamp, period, utc_offset
+        ):
+            self._draw_line(
+                timestamp,
+                low - atr_value * 2.0,
+                timestamp,
+                high + atr_value * 2.0,
+                ORANGE,
+            )
+            self._draw_label(timestamp, low - atr_value * 2.0, label, ORANGE)
+
+    def calc(
+        self,
+        show_volume_profile,
+        show_previous_profile,
+        show_vwap,
+        vwap_anchor,
+        show_vwap_bands,
+        show_cvd,
+        cvd_pivot_length,
+        cvd_min_bars,
+        cvd_min_delta_pct,
+        cvd_reset,
+        show_hidden_cvd,
+        show_cvd_surge,
+        cvd_surge_mult,
+        killzone_max_minutes,
+        show_moving_averages,
+        show_dashboard,
+    ):
+        now = self.time[0]
+        previous_time = self.time[1] if self.bar_index > 0 else now
+        timeframe_seconds = int(self.time_frame.to_seconds())
+        intraday_minutes = timeframe_seconds / 60.0
+        atr14 = Atr.new(14)[0]
+        atr144 = Atr.new(144)[0]
+        atr200 = Atr.new(200)[0]
+        safe_atr = 0.0 if isnan(atr14) else atr14
+        daily_change = self.bar_index > 0 and not self._same_day(now, previous_time, 0)
+        weekly_change = self.bar_index > 0 and not self._same_week(now, previous_time)
+
+        ema21 = Ema.new(self.close, 21)[0]
+        sma50 = Sma.new(self.close, 50)[0]
+        sma200 = Sma.new(self.close, 200)[0]
+        rsi14 = Rsi.new(self.close, 14)[0]
+
+        sydney = self._active(now, '1700-0200', -4)
+        asia = self._active(now, '1900-0400', -4)
+        london = self._active(now, '0300-0700', -4)
+        ny_am = self._active(now, '0800-1200', -4)
+        ny_pm = self._active(now, '1200-1600', -4)
+        in_killzone = (
+            sydney or asia or london or ny_am or ny_pm
+        ) and intraday_minutes <= killzone_max_minutes
+        was_in_killzone = self._in_killzone.get()
+        self._in_killzone.set(in_killzone)
+
+        # Approximate buy/sell volume delta by close location, as in Pine.
+        delta = 0.0
+        if self.high[0] > self.low[0]:
+            delta = self.volume[0] * (
+                (self.close[0] - self.low[0]) - (self.high[0] - self.close[0])
+            ) / (self.high[0] - self.low[0])
+        cvd = self._cvd.get()
+        cvd_reset_trigger = False
+        if cvd_reset == 'Day':
+            cvd_reset_trigger = daily_change
+        elif cvd_reset == 'Week':
+            cvd_reset_trigger = weekly_change
+        elif cvd_reset == 'Killzone Session':
+            cvd_reset_trigger = in_killzone and not was_in_killzone
+        if show_cvd:
+            if cvd_reset != 'None' and cvd_reset_trigger:
+                cvd = 0.0
+            cvd += delta
+        self._cvd.set(cvd)
+        cvd_history: list[float] = []
+        prior_cvd_history = self._cvd_history.get()
+        for value in prior_cvd_history:
+            cvd_history.append(value)
+        cvd_history.append(cvd)
+        if len(cvd_history) > 100:
+            cvd_history = cvd_history[len(cvd_history) - 100:]
+        self._cvd_history.set(cvd_history)
+        cvd_roc = 0.0
+        has_cvd_roc = len(cvd_history) > 10
+        if has_cvd_roc:
+            cvd_roc = cvd_history[len(cvd_history) - 1] - cvd_history[len(cvd_history) - 11]
+        cvd_rocs: list[float] = []
+        prior_cvd_rocs = self._cvd_rocs.get()
+        for value in prior_cvd_rocs:
+            cvd_rocs.append(value)
+        if has_cvd_roc:
+            cvd_rocs.append(cvd_roc)
+            if len(cvd_rocs) > 30:
+                cvd_rocs = cvd_rocs[len(cvd_rocs) - 30:]
+        self._cvd_rocs.set(cvd_rocs)
+        roc_deviation = 0.0
+        if len(cvd_rocs) >= 2:
+            roc_mean = sum(cvd_rocs) / len(cvd_rocs)
+            roc_variance = 0.0
+            for roc_value in cvd_rocs:
+                roc_variance += (roc_value - roc_mean) * (roc_value - roc_mean)
+            roc_deviation = sqrt(roc_variance / len(cvd_rocs))
+        surge_up = show_cvd and show_cvd_surge and intraday_minutes <= 5 and roc_deviation > 0.0 and cvd_roc > roc_deviation * cvd_surge_mult
+        surge_down = show_cvd and show_cvd_surge and intraday_minutes <= 5 and roc_deviation > 0.0 and cvd_roc < -roc_deviation * cvd_surge_mult
+        cvd_surge_magnitude = (
+            abs(cvd_roc) / (roc_deviation * cvd_surge_mult)
+            if roc_deviation > 0.0
+            else 0.0
+        )
+        new_surge_up = surge_up and not self._cvd_surge_up.get()
+        new_surge_down = surge_down and not self._cvd_surge_down.get()
+        self._cvd_surge_up.set(surge_up)
+        self._cvd_surge_down.set(surge_down)
+
+        # Divergence signals use confirmed pivots and compare the CVD value
+        # at the pivot bar with the previous confirmed price pivot.
+        if show_cvd and self.bar_index >= cvd_pivot_length:
+            cvd_high_series, unused_cvd_low = PivotHighLow.new(
+                self.high, cvd_pivot_length, cvd_pivot_length
+            )
+            unused_cvd_high, cvd_low_series = PivotHighLow.new(
+                self.low, cvd_pivot_length, cvd_pivot_length
+            )
+            cvd_price_high = cvd_high_series[0]
+            cvd_price_low = cvd_low_series[0]
+            pivot_cvd = cvd
+            for offset in range(0, cvd_pivot_length):
+                if self.high[offset] > self.low[offset]:
+                    past_delta = self.volume[offset] * (
+                        (self.close[offset] - self.low[offset])
+                        - (self.high[offset] - self.close[offset])
+                    ) / (self.high[offset] - self.low[offset])
+                    pivot_cvd -= past_delta
+            if not isnan(cvd_price_high):
+                previous_price = self._cvd_prev_high_price.get()
+                previous_value = self._cvd_prev_high_value.get()
+                previous_pivot_time = self._cvd_prev_high_time.get()
+                signal_bar = self.bar_index - cvd_pivot_length
+                cvd_min_value = cvd_history[0]
+                cvd_max_value = cvd_history[0]
+                for cvd_value in cvd_history:
+                    cvd_min_value = min(cvd_min_value, cvd_value)
+                    cvd_max_value = max(cvd_max_value, cvd_value)
+                cvd_range = cvd_max_value - cvd_min_value
+                if (
+                    not isnan(previous_price)
+                    and not isnan(previous_value)
+                    and cvd_range > 0.0
+                    and abs(pivot_cvd - previous_value) > cvd_range * cvd_min_delta_pct / 100.0
+                    and signal_bar - self._cvd_last_bear_bar.get() >= cvd_min_bars
+                ):
+                    if cvd_price_high > previous_price and pivot_cvd < previous_value:
+                        self._draw_line(previous_pivot_time, previous_price, self.time[cvd_pivot_length], cvd_price_high, PURPLE, 2)
+                        self._draw_label(self.time[cvd_pivot_length], cvd_price_high, 'CVD Bear Div', PURPLE)
+                        self._cvd_last_bear_bar.set(signal_bar)
+                    elif show_hidden_cvd and cvd_price_high < previous_price and pivot_cvd > previous_value:
+                        self._draw_line(previous_pivot_time, previous_price, self.time[cvd_pivot_length], cvd_price_high, PURPLE(0.55))
+                        self._draw_label(self.time[cvd_pivot_length], cvd_price_high, 'CVD Bear Cont', PURPLE(0.7))
+                        self._cvd_last_bear_bar.set(signal_bar)
+                self._cvd_prev_high_price.set(cvd_price_high)
+                self._cvd_prev_high_value.set(pivot_cvd)
+                self._cvd_prev_high_time.set(self.time[cvd_pivot_length])
+            if not isnan(cvd_price_low):
+                previous_price = self._cvd_prev_low_price.get()
+                previous_value = self._cvd_prev_low_value.get()
+                previous_pivot_time = self._cvd_prev_low_time.get()
+                signal_bar = self.bar_index - cvd_pivot_length
+                cvd_min_value = cvd_history[0]
+                cvd_max_value = cvd_history[0]
+                for cvd_value in cvd_history:
+                    cvd_min_value = min(cvd_min_value, cvd_value)
+                    cvd_max_value = max(cvd_max_value, cvd_value)
+                cvd_range = cvd_max_value - cvd_min_value
+                if (
+                    not isnan(previous_price)
+                    and not isnan(previous_value)
+                    and cvd_range > 0.0
+                    and abs(pivot_cvd - previous_value) > cvd_range * cvd_min_delta_pct / 100.0
+                    and signal_bar - self._cvd_last_bull_bar.get() >= cvd_min_bars
+                ):
+                    if cvd_price_low < previous_price and pivot_cvd > previous_value:
+                        self._draw_line(previous_pivot_time, previous_price, self.time[cvd_pivot_length], cvd_price_low, GREEN, 2)
+                        self._draw_label(self.time[cvd_pivot_length], cvd_price_low, 'CVD Bull Div', GREEN)
+                        self._cvd_last_bull_bar.set(signal_bar)
+                    elif show_hidden_cvd and cvd_price_low > previous_price and pivot_cvd < previous_value:
+                        self._draw_line(previous_pivot_time, previous_price, self.time[cvd_pivot_length], cvd_price_low, GREEN(0.55))
+                        self._draw_label(self.time[cvd_pivot_length], cvd_price_low, 'CVD Bull Cont', GREEN(0.7))
+                        self._cvd_last_bull_bar.set(signal_bar)
+                self._cvd_prev_low_price.set(cvd_price_low)
+                self._cvd_prev_low_value.set(pivot_cvd)
+                self._cvd_prev_low_time.set(self.time[cvd_pivot_length])
+
+        # Anchored VWAP and weighted standard-deviation bands.
+        anchor_started = False
+        if vwap_anchor == 'Daily (00:00)':
+            anchor_started = daily_change
+        elif vwap_anchor == 'NYSE Open (9:30)':
+            anchor_started = (
+                self._active(now, '0930-0931', -5)
+                and not self._active(previous_time, '0930-0931', -5)
+            )
+        else:
+            anchor_started = (
+                self._active(now, '0800-0801', -5)
+                and not self._active(previous_time, '0800-0801', -5)
+            )
+        vwap_pv = self._vwap_pv.get()
+        vwap_vol = self._vwap_vol.get()
+        vwap_pv2 = self._vwap_pv2.get()
+        if anchor_started:
+            vwap_pv = 0.0
+            vwap_vol = 0.0
+            vwap_pv2 = 0.0
+        source_price = (self.high[0] + self.low[0] + self.close[0]) / 3.0
+        volume = max(0.0, self.volume[0])
+        if show_vwap:
+            vwap_pv += source_price * volume
+            vwap_vol += volume
+            vwap_pv2 += source_price * source_price * volume
+        vwap = vwap_pv / vwap_vol if vwap_vol > 0.0 else nan
+        variance = vwap_pv2 / vwap_vol - vwap * vwap if vwap_vol > 0.0 else nan
+        deviation = sqrt(max(0.0, variance)) if not isnan(variance) else nan
+        self._vwap_pv.set(vwap_pv)
+        self._vwap_vol.set(vwap_vol)
+        self._vwap_pv2.set(vwap_pv2)
+
+        # Retain intraday OHLCV bars for current and previous-day levels.
+        vp_data: list[float] = []
+        stored_vp_data = self._vp_data.get()
+        for value in stored_vp_data:
+            vp_data.append(value)
+        stored_previous_vp_data = self._previous_vp_data.get()
+        previous_vp_data: list[float] = []
+        for value in stored_previous_vp_data:
+            previous_vp_data.append(value)
+        vp_anchor_time = self._vp_anchor_time.get()
+        new_vp_bar = self.bar_index != self._vp_last_data_bar.get()
+        previous_vp_anchor_time = self._previous_vp_anchor_time.get()
+        if new_vp_bar and daily_change and len(vp_data) >= 3:
+            previous_vp_data = []
+            for value in vp_data:
+                previous_vp_data.append(value)
+            self._previous_vp_data.set(previous_vp_data)
+            previous_vp_anchor_time = vp_anchor_time
+            self._previous_vp_anchor_time.set(previous_vp_anchor_time)
+            self._previous_vp_end_time.set(now)
+        if new_vp_bar and (daily_change or vp_anchor_time == 0.0):
+            vp_data = []
+            vp_anchor_time = now
+        self._vp_anchor_time.set(vp_anchor_time)
+        bar_volume = max(0.0, self.volume[0])
+        current_bar_data = [
+            self.high[0],
+            self.low[0],
+            bar_volume,
+        ]
+        if not new_vp_bar and len(vp_data) >= 3:
+            vp_data = vp_data[0:len(vp_data) - 3]
+        for value in current_bar_data:
+            vp_data.append(value)
+        if new_vp_bar:
+            self._vp_last_data_bar.set(self.bar_index)
+        if len(vp_data) > PROFILE_MAX_BARS * 3:
+            vp_data = vp_data[len(vp_data) - PROFILE_MAX_BARS * 3:]
+        self._vp_data.set(vp_data)
+        vp_render_config = 'previous' if show_previous_profile else 'current'
+        config_changed = vp_render_config != self._vp_last_draw_config.get()
+        profile_enabled = show_volume_profile and intraday_minutes <= 5
+        should_redraw_profile = (
+            profile_enabled
+            and self.is_last_bar
+            and len(vp_data) > 0
+            and (
+                new_vp_bar
+                or config_changed
+                or self.bar_index != self._vp_last_draw_bar.get()
+            )
+        )
+        if self.is_last_bar and not profile_enabled:
+            for line in self._vp_lines.get():
+                self.chart.erase(line)
+            for line in self._previous_vp_lines.get():
+                self.chart.erase(line)
+            self._vp_lines.set([])
+            self._previous_vp_lines.set([])
+            self._vp_last_draw_bar.set(-1)
+            self._vp_last_draw_config.set('')
+        elif should_redraw_profile:
+            for line in self._vp_lines.get():
+                self.chart.erase(line)
+            for line in self._previous_vp_lines.get():
+                self.chart.erase(line)
+
+            self._vp_lines.set(
+                self._render_volume_profile(
+                    vp_data,
+                    vp_anchor_time,
+                    now,
+                )
+            )
+            previous_lines: list[LineSegment] = []
+            if show_previous_profile and len(previous_vp_data) >= 3:
+                previous_lines = self._render_volume_profile(
+                    previous_vp_data,
+                    previous_vp_anchor_time,
+                    self._previous_vp_end_time.get(),
+                )
+            self._previous_vp_lines.set(previous_lines)
+            self._vp_last_draw_bar.set(self.bar_index)
+            self._vp_last_draw_config.set(vp_render_config)
+
+        if (
+            show_dashboard
+            and self.is_last_bar
+            and self.bar_index != self._dashboard_last_bar.get()
+        ):
+            session_name = 'NY AM' if ny_am else 'NY PM' if ny_pm else 'London' if london else 'Asia' if asia else 'Sydney' if sydney else 'None'
+            rsi_text = 'n/a' if isnan(rsi14) else str(round(rsi14, 1))
+            rsi_color = GREEN if not isnan(rsi14) and rsi14 >= 50.0 else PURPLE if not isnan(rsi14) else GRAY
+            cvd_direction = 'Flat'
+            if len(cvd_history) >= 6:
+                cvd_direction = 'Up' if cvd_history[len(cvd_history) - 1] > cvd_history[len(cvd_history) - 6] else 'Down'
+            cvd_color = GREEN if cvd_direction == 'Up' else PURPLE if cvd_direction == 'Down' else GRAY
+            liquidity_name = (
+                'London Close' if self._active(now, '1000-1100', -5)
+                else 'NYSE Open' if self._active(now, '0930-0931', -5)
+                else 'NY Open' if self._active(now, '0800-0801', -5)
+                else 'Pre-NY' if self._active(now, '0630-0800', -5)
+                else 'London Open' if self._active(now, '0300-0430', -4)
+                else 'Pre-London' if self._active(now, '0100-0300', -4)
+                else 'Asian Open' if self._active(now, '2000-2130', -4)
+                else 'Pre-Asian' if self._active(now, '1800-2000', -4)
+                else 'None'
+            )
+            self._table.clear()
+            self._table.append(TableRow([
+                TableCell('ARK', bg_color=BLACK, text_color=WHITE),
+                TableCell(self.info.ticker),
+                TableCell(rsi_text, text_color=rsi_color),
+                TableCell(session_name),
+                TableCell(cvd_direction, text_color=cvd_color),
+                TableCell(liquidity_name),
+            ]))
+            self.chart.draw(self._table)
+            self._dashboard_last_bar.set(self.bar_index)
+
+        return (
+            plot.Line(
+                ema21 if show_moving_averages else nan,
+                color=BLUE,
+            ),
+            plot.Line(sma50 if show_moving_averages else nan, color=PURPLE),
+            plot.Line(sma200 if show_moving_averages else nan, color=GREEN),
+            plot.Line(vwap if show_vwap else nan, color=ORANGE),
+            plot.Line(vwap + deviation if show_vwap and show_vwap_bands and not isnan(deviation) else nan, color=BLUE(0.45)),
+            plot.Line(vwap - deviation if show_vwap and show_vwap_bands and not isnan(deviation) else nan, color=BLUE(0.45)),
+            plot.Line(vwap + deviation * 2.0 if show_vwap and show_vwap_bands and not isnan(deviation) else nan, color=BLUE(0.25)),
+            plot.Line(vwap - deviation * 2.0 if show_vwap and show_vwap_bands and not isnan(deviation) else nan, color=BLUE(0.25)),
+            plot.Marker(self.low[0] if new_surge_up and cvd_surge_magnitude <= 1.25 else nan),
+            plot.Marker(self.low[0] if new_surge_up and cvd_surge_magnitude > 1.25 and cvd_surge_magnitude <= 1.75 else nan),
+            plot.Marker(self.low[0] if new_surge_up and cvd_surge_magnitude > 1.75 and cvd_surge_magnitude <= 2.5 else nan),
+            plot.Marker(self.low[0] if new_surge_up and cvd_surge_magnitude > 2.5 else nan),
+            plot.Marker(self.high[0] if new_surge_down and cvd_surge_magnitude <= 1.25 else nan),
+            plot.Marker(self.high[0] if new_surge_down and cvd_surge_magnitude > 1.25 and cvd_surge_magnitude <= 1.75 else nan),
+            plot.Marker(self.high[0] if new_surge_down and cvd_surge_magnitude > 1.75 and cvd_surge_magnitude <= 2.5 else nan),
+            plot.Marker(self.high[0] if new_surge_down and cvd_surge_magnitude > 2.5 else nan),
+        )

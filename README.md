@@ -11,10 +11,21 @@
 - [Troubleshooting](#troubleshooting)
 - [Changelog](#changelog)
 - [Support](#support)
+- [Glossary](./GLOSSARY.md)
 
 ## 🎯 Overview
 
 **Ark Indicator** is a professional-grade TradingView Pine Script v6 indicator implementing institutional Smart Money Concepts (SMC) for advanced trading analysis. Designed for traders seeking institutional-level market structure analysis with comprehensive visualization tools.
+
+### Exness Terminal Indie v5 port
+
+The Exness Terminal Indie v5 port is split into three indicators to keep each script within the platform's drawing-change limit. The Sessions and Time indicator and the Volume indicator are complete; the Smart Money Concepts indicator remains in progress:
+
+1. **Complete:** [Ark_Indicator_Exness_Sessions.indie5](./Ark_Indicator_Exness_Sessions.indie5) — killzones, daily/weekly time markers, liquidity timing, and ORB. Active killzones update live; labels have black backgrounds and sit centered just above session highs; ORB is enabled by default and shows current and previous NYSE ranges with high, midpoint, and low lines.
+2. [Ark_Indicator_Exness_SMC.indie5](./Ark_Indicator_Exness_SMC.indie5) — order blocks, FVG/MOG, equal highs/lows, and MSS.
+3. **Complete:** [Ark_Indicator_Exness_Volume.indie5](./Ark_Indicator_Exness_Volume.indie5) — volume profile levels, CVD, anchored VWAP/bands, moving averages, and dashboard. It omits both volume-profile histograms and draws only current-day and previous-day POC, VAH, and VAL. Levels use a 512-bin calculation with candle volume apportioned by each bar's price overlap; the value area expands to 70% of volume around the POC. Because the platform supplies OHLCV bars rather than trade-by-trade volume-at-price data, these are higher-resolution OHLCV estimates, not exact exchange volume profiles. Up to 3,000 bars are retained to cover a full day on common intraday timeframes. Both periods use the same calculation and styling: orange dashed POC, green solid VAH, and purple solid VAL; previous-day lines retain yesterday's prices. The horizontal dashboard is positioned inside the chart and presents ARK, asset, RSI, session, CVD, and liquidity values in one row; RSI values are green at/above 50 and purple below, while CVD is green for up, purple for down, and gray when flat. The 21 EMA uses native dashed styling.
+
+Add all three indicators to the chart; remove the previous combined Indie indicator if it is already installed. Indie has different drawing and input APIs, so some visual details and controls differ from the Pine version. The original Pine scripts remain unchanged.
 
 ### 🚀 Key Features
 - **Session Killzones** - Sydney/Asia/London/NY AM/PM with customizable boundaries
@@ -167,4 +178,3 @@ Documentation - Production ready
 - Verify timezone alignment
 - Test on different timeframes
 - Review documentation for parameters
-

@@ -1,0 +1,855 @@
+# indie:lang_version = 5
+# Ark Indicator - Sessions and Time
+# Split from the Ark Indicator Indie v5 port to stay within the
+# Exness Terminal drawing-change limit.
+
+from datetime import datetime, timedelta
+from math import isnan, nan, sqrt
+
+from indie import Color, MainContext, color, indicator, param, plot
+from indie.algorithms import Atr, Ema, PivotHighLow, Rsi, Sma
+from indie.drawings import (
+    AbsolutePosition,
+    LabelAbs,
+    LineSegment,
+    Rectangle,
+    RelativePosition,
+    Table,
+    TableCell,
+    TableRow,
+    horizontal_anchor as ha,
+    vertical_anchor as va,
+)
+
+
+GREEN = color.hex('#02C80A')
+PURPLE = color.hex('#5E2395')
+ORANGE = color.hex('#FF5100')
+BLUE = color.hex('#2962FF')
+GRAY = color.hex('#787B86')
+WHITE = color.WHITE
+BLACK = color.hex('#000000')
+TRANSPARENT = color.TRANSPARENT
+
+@indicator('Ark Indicator - Sessions and Time', overlay_main_pane=True)
+@param.bool('show_killzones', default=True, title='Sessions: Show Killzones')
+@param.int('killzone_max_minutes', default=45, min=1, max=60, title='Sessions: Maximum chart minutes')
+@param.bool('show_open_separator', default=True, title='Sessions: Show daily open separator')
+@param.bool('show_liquidity', default=True, title='Liquidity: Show timing markers')
+@param.bool('show_week_close', default=True, title='Week Close: Show boundary')
+@param.bool('show_orb', default=True, title='ORB: Enable opening range')
+@param.int('orb_duration_minutes', default=15, min=1, max=240, title='ORB: Duration in minutes')
+@param.bool('show_orb_breaks', default=True, title='ORB: Show breakout labels')
+@plot.line(title='Feature drawings')
+class Main(MainContext):
+    def __init__(self):
+        self._cvd = self.new_var(0.0)
+        cvd_history: list[float] = []
+        cvd_rocs: list[float] = []
+        vp_data: list[float] = []
+        vp_rectangles: list[Rectangle] = []
+        vp_lines: list[LineSegment] = []
+        self._cvd_history = self.new_var(cvd_history)
+        self._cvd_rocs = self.new_var(cvd_rocs)
+        self._cvd_surge_up = self.new_var(False)
+        self._cvd_surge_down = self.new_var(False)
+        self._cvd_prev_high_price = self.new_var(nan)
+        self._cvd_prev_high_value = self.new_var(nan)
+        self._cvd_prev_high_time = self.new_var(0.0)
+        self._cvd_prev_low_price = self.new_var(nan)
+        self._cvd_prev_low_value = self.new_var(nan)
+        self._cvd_prev_low_time = self.new_var(0.0)
+        self._cvd_last_bear_bar = self.new_var(-100000)
+        self._cvd_last_bull_bar = self.new_var(-100000)
+
+        self._vwap_pv = self.new_var(0.0)
+        self._vwap_vol = self.new_var(0.0)
+        self._vwap_pv2 = self.new_var(0.0)
+
+        self._sydney_active = self.new_var(False)
+        self._sydney_start = self.new_var(0.0)
+        self._sydney_high = self.new_var(nan)
+        self._sydney_low = self.new_var(nan)
+        self._sydney_live_box = Rectangle(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            line_color=TRANSPARENT,
+            bg_color=WHITE(0.04),
+        )
+        self._sydney_live_high = LineSegment(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            color=WHITE,
+        )
+        self._sydney_live_low = LineSegment(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            color=WHITE,
+        )
+        self._sydney_live_label = LabelAbs(
+            'Sydney',
+            AbsolutePosition(0.0, 0.0),
+            text_color=WHITE,
+            bg_color=BLACK,
+            font_size=8,
+        )
+        self._asia_active = self.new_var(False)
+        self._asia_start = self.new_var(0.0)
+        self._asia_high = self.new_var(nan)
+        self._asia_low = self.new_var(nan)
+        self._asia_live_box = Rectangle(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            line_color=TRANSPARENT,
+            bg_color=WHITE(0.04),
+        )
+        self._asia_live_high = LineSegment(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            color=WHITE,
+        )
+        self._asia_live_low = LineSegment(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            color=WHITE,
+        )
+        self._asia_live_label = LabelAbs(
+            'Asia',
+            AbsolutePosition(0.0, 0.0),
+            text_color=WHITE,
+            bg_color=BLACK,
+            font_size=8,
+        )
+        self._london_active = self.new_var(False)
+        self._london_start = self.new_var(0.0)
+        self._london_high = self.new_var(nan)
+        self._london_low = self.new_var(nan)
+        self._london_live_box = Rectangle(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            line_color=TRANSPARENT,
+            bg_color=WHITE(0.04),
+        )
+        self._london_live_high = LineSegment(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            color=WHITE,
+        )
+        self._london_live_low = LineSegment(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            color=WHITE,
+        )
+        self._london_live_label = LabelAbs(
+            'London',
+            AbsolutePosition(0.0, 0.0),
+            text_color=WHITE,
+            bg_color=BLACK,
+            font_size=8,
+        )
+        self._ny_am_active = self.new_var(False)
+        self._ny_am_start = self.new_var(0.0)
+        self._ny_am_high = self.new_var(nan)
+        self._ny_am_low = self.new_var(nan)
+        self._ny_am_live_box = Rectangle(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            line_color=TRANSPARENT,
+            bg_color=WHITE(0.04),
+        )
+        self._ny_am_live_high = LineSegment(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            color=WHITE,
+        )
+        self._ny_am_live_low = LineSegment(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            color=WHITE,
+        )
+        self._ny_am_live_label = LabelAbs(
+            'NY AM',
+            AbsolutePosition(0.0, 0.0),
+            text_color=WHITE,
+            bg_color=BLACK,
+            font_size=8,
+        )
+        self._ny_pm_active = self.new_var(False)
+        self._ny_pm_start = self.new_var(0.0)
+        self._ny_pm_high = self.new_var(nan)
+        self._ny_pm_low = self.new_var(nan)
+        self._ny_pm_live_box = Rectangle(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            line_color=TRANSPARENT,
+            bg_color=WHITE(0.04),
+        )
+        self._ny_pm_live_high = LineSegment(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            color=WHITE,
+        )
+        self._ny_pm_live_low = LineSegment(
+            AbsolutePosition(0.0, 0.0),
+            AbsolutePosition(0.0, 0.0),
+            color=WHITE,
+        )
+        self._ny_pm_live_label = LabelAbs(
+            'NY PM',
+            AbsolutePosition(0.0, 0.0),
+            text_color=WHITE,
+            bg_color=BLACK,
+            font_size=8,
+        )
+
+        self._last_pivot_high = self.new_var(nan)
+        self._last_pivot_high_time = self.new_var(0.0)
+        self._last_pivot_low = self.new_var(nan)
+        self._last_pivot_low_time = self.new_var(0.0)
+        self._last_mss_high = self.new_var(nan)
+        self._last_mss_high_time = self.new_var(0.0)
+        self._last_mss_low = self.new_var(nan)
+        self._last_mss_low_time = self.new_var(0.0)
+        bull_order_blocks: list[Rectangle] = []
+        bear_order_blocks: list[Rectangle] = []
+        self._bull_order_blocks = self.new_var(bull_order_blocks)
+        self._bear_order_blocks = self.new_var(bear_order_blocks)
+        self._mog_age = self.new_var(100000)
+
+        self._orb_start = self.new_var(0.0)
+        self._orb_high = self.new_var(nan)
+        self._orb_low = self.new_var(nan)
+        self._orb_frozen = self.new_var(False)
+        self._orb_broke_up = self.new_var(False)
+        self._orb_broke_down = self.new_var(False)
+        self._orb_previous_start = self.new_var(0.0)
+        self._orb_previous_high = self.new_var(nan)
+        self._orb_previous_low = self.new_var(nan)
+        orb_current_lines: list[LineSegment] = []
+        orb_previous_lines: list[LineSegment] = []
+        self._orb_current_lines = self.new_var(orb_current_lines)
+        self._orb_previous_lines = self.new_var(orb_previous_lines)
+
+        self._vp_data = self.new_var(vp_data)
+        self._vp_rectangles = self.new_var(vp_rectangles)
+        self._vp_lines = self.new_var(vp_lines)
+        self._table = Table(position=RelativePosition(va.TOP, ha.RIGHT, 0.02, 0.98))
+
+    def _active(self, timestamp: float, period: str, utc_offset: int) -> bool:
+        local_time = datetime.utcfromtimestamp(timestamp + utc_offset * 3600)
+        minute = local_time.hour * 60 + local_time.minute
+        start = int(period[0:2]) * 60 + int(period[2:4])
+        end = int(period[5:7]) * 60 + int(period[7:9])
+        if start <= end:
+            return minute >= start and minute < end
+        return minute >= start or minute < end
+
+    def _same_day(self, first: float, second: float, utc_offset: int) -> bool:
+        a = datetime.utcfromtimestamp(first + utc_offset * 3600)
+        b = datetime.utcfromtimestamp(second + utc_offset * 3600)
+        return a.year == b.year and a.month == b.month and a.day == b.day
+
+    def _same_week(self, first: float, second: float) -> bool:
+        a = datetime.utcfromtimestamp(first)
+        b = datetime.utcfromtimestamp(second)
+        monday_a = a - timedelta(days=a.weekday())
+        monday_b = b - timedelta(days=b.weekday())
+        return (
+            monday_a.year == monday_b.year
+            and monday_a.month == monday_b.month
+            and monday_a.day == monday_b.day
+        )
+
+    def _draw_line(
+        self,
+        time_a: float,
+        price_a: float,
+        time_b: float,
+        price_b: float,
+        line_color: Color,
+        width: int = 1,
+    ) -> None:
+        self.chart.draw(LineSegment(
+            AbsolutePosition(time_a, price_a),
+            AbsolutePosition(time_b, price_b),
+            color=line_color,
+            line_width=width,
+        ))
+
+    def _draw_label(self, timestamp: float, price: float, text: str, text_color: Color) -> None:
+        self.chart.draw(LabelAbs(
+            text,
+            AbsolutePosition(timestamp, price),
+            text_color=text_color,
+            bg_color=BLACK,
+            font_size=8,
+        ))
+
+    def _draw_live_session(
+        self,
+        start_time: float,
+        high: float,
+        low: float,
+        end_time: float,
+        text: str,
+        safe_atr: float,
+        rectangle: Rectangle,
+        high_line: LineSegment,
+        low_line: LineSegment,
+        label: LabelAbs,
+    ) -> None:
+        rectangle.point_a = AbsolutePosition(start_time, high)
+        rectangle.point_b = AbsolutePosition(end_time, low)
+        self.chart.draw(rectangle)
+
+        high_line.point_a = AbsolutePosition(start_time, high)
+        high_line.point_b = AbsolutePosition(end_time, high)
+        self.chart.draw(high_line)
+
+        low_line.point_a = AbsolutePosition(start_time, low)
+        low_line.point_b = AbsolutePosition(end_time, low)
+        self.chart.draw(low_line)
+
+        label.text = text
+        label.position = AbsolutePosition(
+            (start_time + end_time) / 2.0,
+            high + safe_atr * 0.25,
+        )
+        self.chart.draw(label)
+
+    def _erase_live_session(
+        self,
+        rectangle: Rectangle,
+        high_line: LineSegment,
+        low_line: LineSegment,
+        label: LabelAbs,
+    ) -> None:
+        self.chart.erase(rectangle)
+        self.chart.erase(high_line)
+        self.chart.erase(low_line)
+        self.chart.erase(label)
+
+    def _finish_session(
+        self,
+        start_time: float,
+        high: float,
+        low: float,
+        end_time: float,
+        text: str,
+        safe_atr: float,
+        rectangle: Rectangle,
+        high_line: LineSegment,
+        low_line: LineSegment,
+        label: LabelAbs,
+    ) -> None:
+        self.chart.draw(Rectangle(
+            AbsolutePosition(start_time, high),
+            AbsolutePosition(end_time, low),
+            line_color=TRANSPARENT,
+            line_width=1,
+            bg_color=WHITE(0.04),
+        ))
+        self._draw_line(start_time, high, end_time, high, WHITE)
+        self._draw_line(start_time, low, end_time, low, WHITE)
+        self._draw_label(
+            (start_time + end_time) / 2.0,
+            high + safe_atr * 0.25,
+            text,
+            WHITE,
+        )
+        self._erase_live_session(rectangle, high_line, low_line, label)
+
+    def _redraw_orb(
+        self,
+        old_lines: list[LineSegment],
+        start_time: float,
+        high: float,
+        low: float,
+        end_time: float,
+        previous_session: bool,
+    ) -> list[LineSegment]:
+        if start_time <= 0.0 or isnan(high) or isnan(low):
+            for old_line in old_lines:
+                self.chart.erase(old_line)
+            return []
+
+        high_color = GREEN(0.45) if previous_session else GREEN
+        low_color = PURPLE(0.45) if previous_session else PURPLE
+        mid_color = GRAY(0.4) if previous_session else GRAY(0.75)
+        midpoint = (high + low) / 2.0
+        lines: list[LineSegment] = []
+        if len(old_lines) == 3:
+            lines = old_lines
+        else:
+            for old_line in old_lines:
+                self.chart.erase(old_line)
+            lines = [
+                LineSegment(
+                    AbsolutePosition(start_time, high),
+                    AbsolutePosition(end_time, high),
+                    color=high_color,
+                    line_width=2,
+                ),
+                LineSegment(
+                    AbsolutePosition(start_time, low),
+                    AbsolutePosition(end_time, low),
+                    color=low_color,
+                    line_width=2,
+                ),
+                LineSegment(
+                    AbsolutePosition(start_time, midpoint),
+                    AbsolutePosition(end_time, midpoint),
+                    color=mid_color,
+                    line_width=1,
+                ),
+            ]
+        lines[0].point_a = AbsolutePosition(start_time, high)
+        lines[0].point_b = AbsolutePosition(end_time, high)
+        lines[0].color = high_color
+        lines[1].point_a = AbsolutePosition(start_time, low)
+        lines[1].point_b = AbsolutePosition(end_time, low)
+        lines[1].color = low_color
+        lines[2].point_a = AbsolutePosition(start_time, midpoint)
+        lines[2].point_b = AbsolutePosition(end_time, midpoint)
+        lines[2].color = mid_color
+        for line in lines:
+            self.chart.draw(line)
+        return lines
+
+    def _draw_liquidity_marker(
+        self,
+        enabled: bool,
+        timestamp: float,
+        previous_timestamp: float,
+        low: float,
+        high: float,
+        atr_value: float,
+        period: str,
+        utc_offset: int,
+        label: str,
+    ) -> None:
+        if enabled and self._active(timestamp, period, utc_offset) and not self._active(
+            previous_timestamp, period, utc_offset
+        ):
+            self._draw_line(
+                timestamp,
+                low - atr_value * 2.0,
+                timestamp,
+                high + atr_value * 2.0,
+                ORANGE,
+            )
+            self._draw_label(timestamp, low - atr_value * 2.0, label, ORANGE)
+
+    def calc(
+        self,
+        show_killzones,
+        killzone_max_minutes,
+        show_open_separator,
+        show_liquidity,
+        show_week_close,
+        show_orb,
+        orb_duration_minutes,
+        show_orb_breaks,
+    ):
+        now = self.time[0]
+        previous_time = self.time[1] if self.bar_index > 0 else now
+        timeframe_seconds = int(self.time_frame.to_seconds())
+        intraday_minutes = timeframe_seconds / 60.0
+        atr14 = Atr.new(14)[0]
+        atr144 = Atr.new(144)[0]
+        atr200 = Atr.new(200)[0]
+        safe_atr = 0.0 if isnan(atr14) else atr14
+        daily_change = self.bar_index > 0 and not self._same_day(now, previous_time, 0)
+        weekly_change = self.bar_index > 0 and not self._same_week(now, previous_time)
+
+        ema21 = Ema.new(self.close, 21)[0]
+        sma50 = Sma.new(self.close, 50)[0]
+        sma200 = Sma.new(self.close, 200)[0]
+        rsi14 = Rsi.new(self.close, 14)[0]
+
+        # Fixed-offset session schedules mirror the source indicator's
+        # UTC-4/UTC-5 session definitions.
+        sydney = self._active(now, '1700-0200', -4)
+        asia = self._active(now, '1900-0400', -4)
+        london = self._active(now, '0300-0700', -4)
+        ny_am = self._active(now, '0800-1200', -4)
+        ny_pm = self._active(now, '1200-1600', -4)
+        in_killzone = sydney or asia or london or ny_am or ny_pm
+        killzone_allowed = intraday_minutes <= killzone_max_minutes
+        in_killzone = in_killzone and killzone_allowed
+        was_in_killzone = (
+            self._sydney_active.get()
+            or self._asia_active.get()
+            or self._london_active.get()
+            or self._ny_am_active.get()
+            or self._ny_pm_active.get()
+        )
+
+        sydney_was_active = self._sydney_active.get()
+        sydney_start = self._sydney_start.get()
+        sydney_high = self._sydney_high.get()
+        sydney_low = self._sydney_low.get()
+        if show_killzones and sydney and killzone_allowed:
+            if not sydney_was_active:
+                sydney_start = now
+                sydney_high = self.high[0]
+                sydney_low = self.low[0]
+            else:
+                sydney_high = max(sydney_high, self.high[0])
+                sydney_low = min(sydney_low, self.low[0])
+            self._draw_live_session(
+                sydney_start,
+                sydney_high,
+                sydney_low,
+                now,
+                'Sydney',
+                safe_atr,
+                self._sydney_live_box,
+                self._sydney_live_high,
+                self._sydney_live_low,
+                self._sydney_live_label,
+            )
+        elif sydney_was_active:
+            if show_killzones:
+                self._finish_session(
+                    sydney_start,
+                    sydney_high,
+                    sydney_low,
+                    now,
+                    'Sydney',
+                    safe_atr,
+                    self._sydney_live_box,
+                    self._sydney_live_high,
+                    self._sydney_live_low,
+                    self._sydney_live_label,
+                )
+            else:
+                self._erase_live_session(
+                    self._sydney_live_box,
+                    self._sydney_live_high,
+                    self._sydney_live_low,
+                    self._sydney_live_label,
+                )
+        self._sydney_active.set(show_killzones and sydney and killzone_allowed)
+        self._sydney_start.set(sydney_start)
+        self._sydney_high.set(sydney_high)
+        self._sydney_low.set(sydney_low)
+
+        asia_was_active = self._asia_active.get()
+        asia_start = self._asia_start.get()
+        asia_high = self._asia_high.get()
+        asia_low = self._asia_low.get()
+        if show_killzones and asia and killzone_allowed:
+            if not asia_was_active:
+                asia_start = now
+                asia_high = self.high[0]
+                asia_low = self.low[0]
+            else:
+                asia_high = max(asia_high, self.high[0])
+                asia_low = min(asia_low, self.low[0])
+            self._draw_live_session(
+                asia_start,
+                asia_high,
+                asia_low,
+                now,
+                'Asia',
+                safe_atr,
+                self._asia_live_box,
+                self._asia_live_high,
+                self._asia_live_low,
+                self._asia_live_label,
+            )
+        elif asia_was_active:
+            if show_killzones:
+                self._finish_session(
+                    asia_start,
+                    asia_high,
+                    asia_low,
+                    now,
+                    'Asia',
+                    safe_atr,
+                    self._asia_live_box,
+                    self._asia_live_high,
+                    self._asia_live_low,
+                    self._asia_live_label,
+                )
+            else:
+                self._erase_live_session(
+                    self._asia_live_box,
+                    self._asia_live_high,
+                    self._asia_live_low,
+                    self._asia_live_label,
+                )
+        self._asia_active.set(show_killzones and asia and killzone_allowed)
+        self._asia_start.set(asia_start)
+        self._asia_high.set(asia_high)
+        self._asia_low.set(asia_low)
+
+        london_was_active = self._london_active.get()
+        london_start = self._london_start.get()
+        london_high = self._london_high.get()
+        london_low = self._london_low.get()
+        if show_killzones and london and killzone_allowed:
+            if not london_was_active:
+                london_start = now
+                london_high = self.high[0]
+                london_low = self.low[0]
+            else:
+                london_high = max(london_high, self.high[0])
+                london_low = min(london_low, self.low[0])
+            self._draw_live_session(
+                london_start,
+                london_high,
+                london_low,
+                now,
+                'London',
+                safe_atr,
+                self._london_live_box,
+                self._london_live_high,
+                self._london_live_low,
+                self._london_live_label,
+            )
+        elif london_was_active:
+            if show_killzones:
+                self._finish_session(
+                    london_start,
+                    london_high,
+                    london_low,
+                    now,
+                    'London',
+                    safe_atr,
+                    self._london_live_box,
+                    self._london_live_high,
+                    self._london_live_low,
+                    self._london_live_label,
+                )
+            else:
+                self._erase_live_session(
+                    self._london_live_box,
+                    self._london_live_high,
+                    self._london_live_low,
+                    self._london_live_label,
+                )
+        self._london_active.set(show_killzones and london and killzone_allowed)
+        self._london_start.set(london_start)
+        self._london_high.set(london_high)
+        self._london_low.set(london_low)
+
+        ny_am_was_active = self._ny_am_active.get()
+        ny_am_start = self._ny_am_start.get()
+        ny_am_high = self._ny_am_high.get()
+        ny_am_low = self._ny_am_low.get()
+        if show_killzones and ny_am and killzone_allowed:
+            if not ny_am_was_active:
+                ny_am_start = now
+                ny_am_high = self.high[0]
+                ny_am_low = self.low[0]
+            else:
+                ny_am_high = max(ny_am_high, self.high[0])
+                ny_am_low = min(ny_am_low, self.low[0])
+            self._draw_live_session(
+                ny_am_start,
+                ny_am_high,
+                ny_am_low,
+                now,
+                'NY AM',
+                safe_atr,
+                self._ny_am_live_box,
+                self._ny_am_live_high,
+                self._ny_am_live_low,
+                self._ny_am_live_label,
+            )
+        elif ny_am_was_active:
+            if show_killzones:
+                self._finish_session(
+                    ny_am_start,
+                    ny_am_high,
+                    ny_am_low,
+                    now,
+                    'NY AM',
+                    safe_atr,
+                    self._ny_am_live_box,
+                    self._ny_am_live_high,
+                    self._ny_am_live_low,
+                    self._ny_am_live_label,
+                )
+            else:
+                self._erase_live_session(
+                    self._ny_am_live_box,
+                    self._ny_am_live_high,
+                    self._ny_am_live_low,
+                    self._ny_am_live_label,
+                )
+        self._ny_am_active.set(show_killzones and ny_am and killzone_allowed)
+        self._ny_am_start.set(ny_am_start)
+        self._ny_am_high.set(ny_am_high)
+        self._ny_am_low.set(ny_am_low)
+
+        ny_pm_was_active = self._ny_pm_active.get()
+        ny_pm_start = self._ny_pm_start.get()
+        ny_pm_high = self._ny_pm_high.get()
+        ny_pm_low = self._ny_pm_low.get()
+        if show_killzones and ny_pm and killzone_allowed:
+            if not ny_pm_was_active:
+                ny_pm_start = now
+                ny_pm_high = self.high[0]
+                ny_pm_low = self.low[0]
+            else:
+                ny_pm_high = max(ny_pm_high, self.high[0])
+                ny_pm_low = min(ny_pm_low, self.low[0])
+            self._draw_live_session(
+                ny_pm_start,
+                ny_pm_high,
+                ny_pm_low,
+                now,
+                'NY PM',
+                safe_atr,
+                self._ny_pm_live_box,
+                self._ny_pm_live_high,
+                self._ny_pm_live_low,
+                self._ny_pm_live_label,
+            )
+        elif ny_pm_was_active:
+            if show_killzones:
+                self._finish_session(
+                    ny_pm_start,
+                    ny_pm_high,
+                    ny_pm_low,
+                    now,
+                    'NY PM',
+                    safe_atr,
+                    self._ny_pm_live_box,
+                    self._ny_pm_live_high,
+                    self._ny_pm_live_low,
+                    self._ny_pm_live_label,
+                )
+            else:
+                self._erase_live_session(
+                    self._ny_pm_live_box,
+                    self._ny_pm_live_high,
+                    self._ny_pm_live_low,
+                    self._ny_pm_live_label,
+                )
+        self._ny_pm_active.set(show_killzones and ny_pm and killzone_allowed)
+        self._ny_pm_start.set(ny_pm_start)
+        self._ny_pm_high.set(ny_pm_high)
+        self._ny_pm_low.set(ny_pm_low)
+
+        if show_open_separator and daily_change and intraday_minutes <= killzone_max_minutes:
+            self._draw_line(now, self.low[0] - safe_atr, now, self.high[0] + safe_atr, GRAY(0.45))
+            self._draw_label(now, self.open[0], 'DO', GRAY(0.8))
+
+        if show_week_close and weekly_change and self.bar_index > 0:
+            self._draw_line(previous_time, self.high[1], previous_time, self.low[1], color.RED)
+            next_week = now + 7 * 24 * 60 * 60
+            self._draw_line(next_week, self.high[0], next_week, self.low[0], color.RED(0.5))
+            second_week = now + 14 * 24 * 60 * 60
+            self._draw_line(second_week, self.high[0], second_week, self.low[0], color.RED(0.35))
+
+        # Liquidity timing marks (limited to five-minute charts).
+        if show_liquidity and intraday_minutes <= 5:
+            self._draw_liquidity_marker(True, now, previous_time, self.low[0], self.high[0], safe_atr, '1800-2000', -4, 'PA')
+            self._draw_liquidity_marker(True, now, previous_time, self.low[0], self.high[0], safe_atr, '2000-2130', -4, 'AO')
+            self._draw_liquidity_marker(True, now, previous_time, self.low[0], self.high[0], safe_atr, '0100-0300', -4, 'PL')
+            self._draw_liquidity_marker(True, now, previous_time, self.low[0], self.high[0], safe_atr, '0300-0430', -4, 'LO')
+            self._draw_liquidity_marker(True, now, previous_time, self.low[0], self.high[0], safe_atr, '0630-0800', -5, 'PN')
+            self._draw_liquidity_marker(True, now, previous_time, self.low[0], self.high[0], safe_atr, '0800-0801', -5, 'NY')
+            self._draw_liquidity_marker(True, now, previous_time, self.low[0], self.high[0], safe_atr, '0930-0931', -5, 'NYSE')
+            self._draw_liquidity_marker(True, now, previous_time, self.low[0], self.high[0], safe_atr, '1000-1100', -5, 'LC')
+
+        # Opening range is reset on the NYSE cash open and stops updating
+        # after the selected number of minutes.
+        orb_started = (
+            self._active(now, '0930-0931', -5)
+            and not self._active(previous_time, '0930-0931', -5)
+        )
+        orb_start = self._orb_start.get()
+        orb_high = self._orb_high.get()
+        orb_low = self._orb_low.get()
+        orb_frozen = self._orb_frozen.get()
+        orb_broke_up = self._orb_broke_up.get()
+        orb_broke_down = self._orb_broke_down.get()
+        orb_previous_start = self._orb_previous_start.get()
+        orb_previous_high = self._orb_previous_high.get()
+        orb_previous_low = self._orb_previous_low.get()
+        orb_current_lines = self._orb_current_lines.get()
+        orb_previous_lines = self._orb_previous_lines.get()
+        if show_orb and intraday_minutes <= 15:
+            if orb_started:
+                if orb_start > 0.0 and not isnan(orb_high) and not isnan(orb_low):
+                    for old_line in orb_previous_lines:
+                        self.chart.erase(old_line)
+                    orb_previous_lines = []
+                    orb_previous_start = orb_start
+                    orb_previous_high = orb_high
+                    orb_previous_low = orb_low
+                    orb_previous_lines = orb_current_lines
+                    orb_current_lines = []
+                orb_start = now
+                orb_high = self.high[0]
+                orb_low = self.low[0]
+                orb_frozen = False
+                orb_broke_up = False
+                orb_broke_down = False
+            elif orb_start > 0 and not orb_frozen:
+                elapsed_minutes = (now - orb_start) / 60.0
+                if elapsed_minutes < orb_duration_minutes:
+                    orb_high = max(orb_high, self.high[0])
+                    orb_low = min(orb_low, self.low[0])
+                else:
+                    orb_frozen = True
+                    self._draw_label(now, orb_high, 'ORB High', GREEN)
+                    self._draw_label(now, orb_low, 'ORB Low', PURPLE)
+            if orb_frozen and show_orb_breaks:
+                if not orb_broke_up and self.close[0] > orb_high:
+                    self._draw_label(now, orb_high, 'ORB Break', GREEN)
+                    orb_broke_up = True
+                if not orb_broke_down and self.close[0] < orb_low:
+                    self._draw_label(now, orb_low, 'ORB Break', PURPLE)
+                    orb_broke_down = True
+            orb_end = now + timeframe_seconds * 100
+            orb_previous_lines = self._redraw_orb(
+                orb_previous_lines,
+                orb_previous_start,
+                orb_previous_high,
+                orb_previous_low,
+                orb_end,
+                True,
+            )
+            orb_current_lines = self._redraw_orb(
+                orb_current_lines,
+                orb_start,
+                orb_high,
+                orb_low,
+                orb_end,
+                False,
+            )
+        else:
+            for old_line in orb_previous_lines:
+                self.chart.erase(old_line)
+            for old_line in orb_current_lines:
+                self.chart.erase(old_line)
+            orb_previous_lines = []
+            orb_current_lines = []
+            orb_previous_start = 0.0
+            orb_previous_high = nan
+            orb_previous_low = nan
+            orb_start = 0.0
+            orb_high = nan
+            orb_low = nan
+            orb_frozen = False
+            orb_broke_up = False
+            orb_broke_down = False
+        self._orb_start.set(orb_start)
+        self._orb_high.set(orb_high)
+        self._orb_low.set(orb_low)
+        self._orb_frozen.set(orb_frozen)
+        self._orb_broke_up.set(orb_broke_up)
+        self._orb_broke_down.set(orb_broke_down)
+        self._orb_previous_start.set(orb_previous_start)
+        self._orb_previous_high.set(orb_previous_high)
+        self._orb_previous_low.set(orb_previous_low)
+        self._orb_current_lines.set(orb_current_lines)
+        self._orb_previous_lines.set(orb_previous_lines)
+
+        return (plot.Line(nan),)
